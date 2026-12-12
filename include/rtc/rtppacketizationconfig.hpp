@@ -14,7 +14,25 @@
 #include "dependencydescriptor.hpp"
 #include "rtp.hpp"
 
+#include <memory>
+#include <mutex>
+
 namespace rtc {
+
+// tvheadend: transport-wide congestion control (draft-holmer-rmcat-transport-wide-cc-extensions)
+// state of the sender: the next transport-wide sequence number and the send time and size of
+// the last 4096 packets (the RTCP feedback refers to them by sequence number)
+struct RTC_CPP_EXPORT TwccState {
+	struct Record {
+		uint16_t seq = 0;
+		uint16_t size = 0;
+		int64_t us = 0; // steady clock (CLOCK_MONOTONIC), microseconds
+		bool valid = false;
+	};
+	std::mutex mutex;
+	uint16_t next = 0;
+	Record ring[4096];
+};
 
 struct RTC_CPP_EXPORT VideoLayersAllocation;
 
@@ -102,6 +120,26 @@ public:
 	// capture wallclock and compute true glass-to-glass latency.
 	// https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/abs-capture-time
 	uint8_t absCaptureTimeId = 0;
+
+	// tvheadend: one generic header extension with a caller supplied body
+	// (set per frame with rtcSetTrackRtpExtension()). Written into every
+	// packet when customExtId > 0 and customExtLen > 0.
+	uint8_t customExtId = 0;
+	uint8_t customExtLen = 0;
+	uint8_t customExtData[8] = {};
+
+	// tvheadend: marker bit of the following packets: -1 as the packetizer
+	// decides, 0 never, 1 always (rtcSetTrackRtpMarker())
+	int8_t markerMode = -1;
+
+	// tvheadend: transport-wide sequence number header extension (2 bytes) in every packet
+	// when twccId > 0 and twcc is set (rtcSetTrackTwcc())
+	uint8_t twccId = 0;
+	std::shared_ptr<TwccState> twcc;
+
+	// tvheadend: a message with an empty payload becomes a padding only RTP packet (RFC 3550
+	// 5.1, P bit) with padLen padding octets while padLen > 0 (rtcSetTrackRtpPadding())
+	uint8_t padLen = 0;
 
 	/// Construct RTP configuration used in packetization process
 	/// @param ssrc SSRC of source

@@ -461,6 +461,10 @@ RTC_C_EXPORT int rtcChainRtcpSrReporter(int tr);
 // Chain RtcpNackResponder on track
 RTC_C_EXPORT int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount);
 
+// tvheadend: retransmissions on NACK are limited to this many bits per second (0: no limit); a
+// packet is not retransmitted again within 100 ms (a congested path would see a NACK storm)
+RTC_C_EXPORT int rtcSetTrackNackBudget(int tr, int bitsPerSecond);
+
 // Chain PliHandler on track
 RTC_C_EXPORT int rtcChainPliHandler(int tr, rtcPliHandlerCallbackFunc cb);
 
@@ -481,6 +485,34 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
 
 // Set RTP timestamp for track identified by given id
 RTC_C_EXPORT int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp);
+
+// tvheadend: header extension (id 1..255, body of 1..8 bytes) written into the
+// following RTP packets of a packetized track; len 0 or id 0 switches it off
+RTC_C_EXPORT int rtcSetTrackRtpExtension(int id, int extId, const void *data, int len);
+
+// tvheadend: payload type and marker bit (-1 packetizer default, 0, 1) of the following
+// RTP packets of a packetized track
+RTC_C_EXPORT int rtcSetTrackRtpPayloadType(int id, int payloadType);
+RTC_C_EXPORT int rtcSetTrackRtpMarker(int id, int mode);
+
+// tvheadend: RTP timestamp rtpTs of the track corresponds to the CLOCK_MONOTONIC time monoUs
+// (microseconds); the RTCP sender reports use this mapping (clockRate in Hz) instead of the
+// last sent packet, and a report is sent with the next packet
+RTC_C_EXPORT int rtcSetTrackSrAnchor(int id, uint32_t rtpTs, int64_t monoUs, uint32_t clockRate);
+
+// tvheadend: transport-wide congestion control sequence number extension (extId 1..255, 0 off)
+// in the RTP packets of a packetized track; rtcGetTrackTwccSent() returns the send time
+// (CLOCK_MONOTONIC, microseconds) and the packet size of a sequence number of the last 4096
+// packets, RTC_ERR_NOT_AVAIL if it is not known
+RTC_C_EXPORT int rtcSetTrackTwcc(int id, int extId);
+RTC_C_EXPORT int rtcGetTrackTwccSent(int id, uint16_t seq, int64_t *monoUs, int *size);
+// sequence number the next packet of the track gets
+RTC_C_EXPORT int rtcGetTrackTwccNext(int id, uint16_t *seq);
+
+// tvheadend: while padLen (0..255) > 0 an empty message sent on a packetized track becomes a
+// padding only RTP packet (RFC 3550 5.1) with that many padding octets, which uses the next
+// sequence number (bandwidth probing)
+RTC_C_EXPORT int rtcSetTrackRtpPadding(int id, int padLen);
 
 // Get timestamp of last RTCP SR, result is written to timestamp
 RTC_C_EXPORT int rtcGetLastTrackSenderReportTimestamp(int id, uint32_t *timestamp);

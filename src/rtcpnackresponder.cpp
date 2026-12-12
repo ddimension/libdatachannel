@@ -15,6 +15,7 @@
 #include "impl/utils.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <random>
@@ -104,6 +105,32 @@ void RtcpNackResponder::incoming(message_vector &messages, const message_callbac
 
 			for (auto sequenceNumber : missingSequenceNumbers) {
 				if (auto packet = mStorage->get(sequenceNumber)) {
+					{
+						// tvheadend: not again within 100 ms, and within the budget
+						auto nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+						                 std::chrono::steady_clock::now().time_since_epoch())
+						                 .count();
+						std::lock_guard<std::mutex> limit(mLimitMutex);
+						auto &r = mResent[sequenceNumber & 2047];
+						if (r.us && r.seq == sequenceNumber && nowUs - r.us < 100000)
+							continue;
+						int64_t budget = mBudgetBps;
+						if (budget > 0) {
+							double rate = double(budget) / 8.0;
+							if (mTokenUs)
+								mTokens += rate * double(nowUs - mTokenUs) / 1e6;
+							else
+								mTokens = rate * 0.1;
+							mTokenUs = nowUs;
+							if (mTokens > rate * 0.2)
+								mTokens = rate * 0.2;
+							if (mTokens < double(packet->size()))
+								continue;
+							mTokens -= double(packet->size());
+						}
+						r.seq = sequenceNumber;
+						r.us = nowUs;
+					}
 					if (rtxEnabled) {
 						// RTX sender mode: wrap in RTX before sending
 						auto rtxPacket = wrapInRtx(packet);

@@ -11,6 +11,7 @@
 #include "rtppacketizer.hpp"
 #include "video_layers_allocation.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -31,6 +32,12 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
 
 	const bool setVideoRotation =
 	    (rtpConfig->videoOrientationId != 0) && mark && (rtpConfig->videoOrientation != 0);
+
+	const bool setCustomExt = rtpConfig->customExtId > 0 && rtpConfig->customExtLen > 0 &&
+	                          rtpConfig->customExtLen <= sizeof(rtpConfig->customExtData);
+
+	const bool setTwcc = rtpConfig->twccId > 0 && rtpConfig->twcc;
+	const size_t padLen = payload.empty() ? rtpConfig->padLen : 0;
 
 	const bool setAbsCaptureTime =
 	    rtpConfig->absCaptureTimeId > 0 && frameInfo && frameInfo->absCaptureTimeNtp.has_value();
@@ -64,6 +71,8 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
 	    (rtpConfig->rid.has_value() && rtpConfig->ridId > 14) ||
 	    (videoLayersAllocationBuf.size() > 14 || rtpConfig->videoLayersAllocationId > 14) ||
 	    rtpConfig->playoutDelayId > 14 ||
+	    (setCustomExt && rtpConfig->customExtId > 14) ||
+	    (setTwcc && rtpConfig->twccId > 14) ||
 	    (setAbsCaptureTime && rtpConfig->absCaptureTimeId > 14)) {
 		twoByteHeader = true;
 	}
@@ -80,6 +89,12 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
 
 	if (setColorSpace)
 		rtpExtHeaderSize += headerSize + 4;
+
+	if (setCustomExt)
+		rtpExtHeaderSize += headerSize + rtpConfig->customExtLen;
+
+	if (setTwcc)
+		rtpExtHeaderSize += headerSize + 2;
 
 	if (setAbsCaptureTime)
 		rtpExtHeaderSize += headerSize + 8;
@@ -103,14 +118,20 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
 	// according to RFC 3550, sec. 5.3.1.
 	rtpExtHeaderSize = (rtpExtHeaderSize + 3) & ~3;
 
-	auto message = make_message(RtpHeaderSize + rtpExtHeaderSize + payload.size());
+	uint16_t twccSeq = 0;
+	if (setTwcc) {
+		std::lock_guard<std::mutex> lock(rtpConfig->twcc->mutex);
+		twccSeq = rtpConfig->twcc->next++;
+	}
+
+	auto message = make_message(RtpHeaderSize + rtpExtHeaderSize + payload.size() + padLen);
 	auto *rtp = reinterpret_cast<RtpHeader *>(message->data());
 	rtp->setPayloadType(rtpConfig->payloadType);
 	rtp->setSeqNumber(rtpConfig->sequenceNumber++); // increase sequence number
 	rtp->setTimestamp(rtpConfig->timestamp);
 	rtp->setSsrc(rtpConfig->ssrc);
 
-	if (mark) {
+	if (rtpConfig->markerMode < 0 ? mark : rtpConfig->markerMode > 0) {
 		rtp->setMarker(true);
 	}
 
@@ -182,6 +203,19 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
 			    twoByteHeader, offset, rtpConfig->colorSpaceId, data, 4);
 		}
 
+		if (setCustomExt) {
+			byte data[sizeof(rtpConfig->customExtData)];
+			for (size_t i = 0; i < sizeof(data); i++)
+				data[i] = byte(rtpConfig->customExtData[i]);
+			offset += extHeader->writeHeader(
+			    twoByteHeader, offset, rtpConfig->customExtId, data, rtpConfig->customExtLen);
+		}
+
+		if (setTwcc) {
+			byte data[2] = {byte(twccSeq >> 8), byte(twccSeq & 0xFF)};
+			offset += extHeader->writeHeader(twoByteHeader, offset, rtpConfig->twccId, data, 2);
+		}
+
 		if (setAbsCaptureTime) {
 			// 8-byte (shortened) form: 64-bit NTP timestamp, network order.
 			// https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/abs-capture-time
@@ -200,6 +234,22 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
 	rtp->preparePacket();
 
 	std::memcpy(message->data() + RtpHeaderSize + rtpExtHeaderSize, payload.data(), payload.size());
+
+	if (padLen > 0) {
+		// padding: P bit, the last octet counts the padding octets (RFC 3550 5.1)
+		reinterpret_cast<uint8_t *>(message->data())[0] |= 0x20;
+		reinterpret_cast<uint8_t *>(message->data())[message->size() - 1] = uint8_t(padLen);
+	}
+
+	if (setTwcc) {
+		auto now = std::chrono::steady_clock::now().time_since_epoch();
+		std::lock_guard<std::mutex> lock(rtpConfig->twcc->mutex);
+		auto &rec = rtpConfig->twcc->ring[twccSeq & 4095];
+		rec.seq = twccSeq;
+		rec.size = uint16_t(message->size());
+		rec.us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+		rec.valid = true;
+	}
 
 	return message;
 }
@@ -221,6 +271,12 @@ void RtpPacketizer::outgoing(message_vector &messages,
 				        std::chrono::duration<double>(*frameInfo->timestampSeconds).count());
 			else
 				rtpConfig->timestamp = frameInfo->timestamp;
+		}
+
+		if (rtpConfig->padLen > 0 && message->empty()) {
+			// padding only packet (rtcSetTrackRtpPadding())
+			result.push_back(packetize(binary(), false, message->frameInfo));
+			continue;
 		}
 
 		auto payloads = fragment(std::move(*message));

@@ -15,6 +15,7 @@
 #include "description.hpp"
 #include "rtp.hpp"
 
+#include <atomic>
 #include <mutex>
 #include <queue>
 #include <unordered_map>
@@ -31,6 +32,9 @@ public:
 	void incoming(message_vector &messages, const message_callback &send) override;
 	void outgoing(message_vector &messages, const message_callback &send) override;
 
+	/// tvheadend: retransmission budget in bits per second, 0 unlimited
+	void setBudget(int64_t bitsPerSecond) { mBudgetBps = bitsPerSecond; }
+
 private:
 	message_ptr wrapInRtx(const message_ptr &original);
 
@@ -40,6 +44,17 @@ private:
 	uint16_t mRtxSequenceNumber = 0;
 	bool mRtxEnabled = false;
 	std::mutex mMutex;
+
+	// tvheadend: retransmission rate limit
+	std::atomic<int64_t> mBudgetBps{0};
+	std::mutex mLimitMutex;
+	double mTokens = 0;                  // bytes
+	int64_t mTokenUs = 0;
+	struct Resent {
+		uint16_t seq = 0;
+		int64_t us = 0;
+	};
+	Resent mResent[2048];
 
 	// Packet storage
 	class RTC_CPP_EXPORT Storage {

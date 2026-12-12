@@ -30,6 +30,7 @@ std::unordered_map<int, shared_ptr<DataChannel>> dataChannelMap;
 std::unordered_map<int, shared_ptr<Track>> trackMap;
 #if RTC_ENABLE_MEDIA
 std::unordered_map<int, shared_ptr<RtcpSrReporter>> rtcpSrReporterMap;
+std::unordered_map<int, shared_ptr<RtcpNackResponder>> rtcpNackResponderMap;
 std::unordered_map<int, shared_ptr<RtpPacketizationConfig>> rtpConfigMap;
 std::unordered_map<int, shared_ptr<RtcpReceivingSession>> rtcpReceivingSessionMap;
 #endif
@@ -120,6 +121,7 @@ void eraseTrack(int tr) {
 		throw std::invalid_argument("Track ID does not exist");
 #if RTC_ENABLE_MEDIA
 	rtcpSrReporterMap.erase(tr);
+	rtcpNackResponderMap.erase(tr);
 	rtpConfigMap.erase(tr);
 	rtcpReceivingSessionMap.erase(tr);
 #endif
@@ -135,6 +137,7 @@ size_t eraseAll() {
 #if RTC_ENABLE_MEDIA
 	count += rtcpSrReporterMap.size() + rtpConfigMap.size() + rtcpReceivingSessionMap.size();
 	rtcpSrReporterMap.clear();
+	rtcpNackResponderMap.clear();
 	rtpConfigMap.clear();
 	rtcpReceivingSessionMap.clear();
 #endif
@@ -170,6 +173,7 @@ void eraseChannel(int id) {
 		userPointerMap.erase(id);
 #if RTC_ENABLE_MEDIA
 		rtcpSrReporterMap.erase(id);
+		rtcpNackResponderMap.erase(id);
 		rtpConfigMap.erase(id);
 		rtcpReceivingSessionMap.erase(id);
 #endif
@@ -1579,6 +1583,25 @@ int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount) {
 		auto track = getTrack(tr);
 		auto responder = std::make_shared<RtcpNackResponder>(maxStoredPacketsCount);
 		track->chainMediaHandler(responder);
+		{
+			std::lock_guard lock(mutex);
+			rtcpNackResponderMap[tr] = responder;
+		}
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetTrackNackBudget(int tr, int bitsPerSecond) {
+	return wrap([&] {
+		shared_ptr<RtcpNackResponder> responder;
+		{
+			std::lock_guard lock(mutex);
+			if (auto it = rtcpNackResponderMap.find(tr); it != rtcpNackResponderMap.end())
+				responder = it->second;
+		}
+		if (!responder)
+			return RTC_ERR_NOT_AVAIL;
+		responder->setBudget(bitsPerSecond);
 		return RTC_ERR_SUCCESS;
 	});
 }
@@ -1650,6 +1673,97 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
 	return wrap([&] {
 		auto config = getRtpConfig(id);
 		config->timestamp = timestamp;
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetTrackRtpExtension(int id, int extId, const void *data, int len) {
+	return wrap([&] {
+		auto config = getRtpConfig(id);
+		if (extId < 0 || extId > 255 || len < 0 || len > (int)sizeof(config->customExtData) ||
+		    (len > 0 && !data))
+			return RTC_ERR_INVALID;
+		if (len > 0)
+			std::memcpy(config->customExtData, data, len);
+		config->customExtLen = uint8_t(len);
+		config->customExtId = uint8_t(extId);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetTrackRtpPayloadType(int id, int payloadType) {
+	return wrap([&] {
+		auto config = getRtpConfig(id);
+		if (payloadType < 0 || payloadType > 127)
+			return RTC_ERR_INVALID;
+		config->payloadType = uint8_t(payloadType);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetTrackRtpMarker(int id, int mode) {
+	return wrap([&] {
+		auto config = getRtpConfig(id);
+		config->markerMode = mode < 0 ? -1 : (mode > 0 ? 1 : 0);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetTrackTwcc(int id, int extId) {
+	return wrap([&] {
+		auto config = getRtpConfig(id);
+		if (extId < 0 || extId > 255)
+			return RTC_ERR_INVALID;
+		if (extId > 0 && !config->twcc)
+			config->twcc = std::make_shared<TwccState>();
+		config->twccId = uint8_t(extId);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcGetTrackTwccSent(int id, uint16_t seq, int64_t *monoUs, int *size) {
+	return wrap([&] {
+		auto config = getRtpConfig(id);
+		if (!config->twcc)
+			return RTC_ERR_NOT_AVAIL;
+		std::lock_guard<std::mutex> lock(config->twcc->mutex);
+		const auto &rec = config->twcc->ring[seq & 4095];
+		if (!rec.valid || rec.seq != seq)
+			return RTC_ERR_NOT_AVAIL;
+		if (monoUs)
+			*monoUs = rec.us;
+		if (size)
+			*size = rec.size;
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcGetTrackTwccNext(int id, uint16_t *seq) {
+	return wrap([&] {
+		auto config = getRtpConfig(id);
+		if (!config->twcc || !seq)
+			return RTC_ERR_NOT_AVAIL;
+		std::lock_guard<std::mutex> lock(config->twcc->mutex);
+		*seq = config->twcc->next;
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetTrackRtpPadding(int id, int padLen) {
+	return wrap([&] {
+		auto config = getRtpConfig(id);
+		if (padLen < 0 || padLen > 255)
+			return RTC_ERR_INVALID;
+		config->padLen = uint8_t(padLen);
+		return RTC_ERR_SUCCESS;
+	});
+}
+
+int rtcSetTrackSrAnchor(int id, uint32_t rtpTs, int64_t monoUs, uint32_t clockRate) {
+	return wrap([&] {
+		if (clockRate == 0)
+			return RTC_ERR_INVALID;
+		getRtcpSrReporter(id)->setAnchor(rtpTs, monoUs, clockRate);
 		return RTC_ERR_SUCCESS;
 	});
 }
